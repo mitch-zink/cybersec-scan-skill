@@ -161,6 +161,8 @@ KEY_PREFIXES = ("sk", "rk", "pk", "whsec", "xox", "ghp", "gho", "ghs", "glpat", 
 NOT_SECRET_NAME = re.compile(r"idempotency|version|nonce|request[_-]?id|correlation|trace[_-]?id|site_?key|publishable", re.I)
 PLACEHOLDER = re.compile(r"\$\{?\w|<[^>]{2,}>|\.\.\.|\{\{")
 IDENTIFIER = re.compile(r"[a-z]+(?:[_-][a-z0-9]+){2,}")
+# Public ids that job-board URLs carry in the query string (Paycom clientkey, Greenhouse board token, OAuth client id).
+PUBLIC_URL_PARAM = re.compile(r"[?&](client_?key|client_?id|board_?token)=", re.I)
 PUBLIC_FILES = ("google-services.json", "GoogleService-Info.plist")
 SECRET_NOISE = {}
 
@@ -190,6 +192,8 @@ def secret_noise(root, f, window=None):
         return None
     if PLACEHOLDER.search(window):
         return "placeholder"
+    if PUBLIC_URL_PARAM.search(window):
+        return "public-url-id"
     value = max(re.split(r"[\s=:\"'`,;]+", window), key=len)
     if IDENTIFIER.fullmatch(value) and not value.lower().startswith(KEY_PREFIXES):
         return "identifier"
@@ -198,8 +202,29 @@ def secret_noise(root, f, window=None):
     return None
 
 
-def secret_public(rp, f, window):
-    """Note when the secret is public or test-only by design (kept, low severity), else None."""
+def _near(root, f, n=3):
+    """The n lines on each side of the match, read in memory only. Empty when they cannot be read."""
+    try:
+        if f.get("Commit"):
+            r = subprocess.run(["git", "show", f"{f['Commit']}:{f['File']}"], cwd=root, capture_output=True, text=True,
+                               errors="ignore", timeout=30)
+            text = r.stdout if r.returncode == 0 else ""
+        else:
+            text = pathlib.Path(root, f["File"]).read_text(errors="ignore")
+        lines = text.splitlines()
+        return "\n".join(lines[max(0, f["StartLine"] - 1 - n):f["StartLine"] + n])
+    except (OSError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return ""
+
+
+AWS_SECRET = re.compile(r"(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])")
+
+
+def secret_public(rp, f, window, near=None):
+    """Note when the secret is public, test-only or not usable alone (kept, low severity), else None."""
+    if f.get("RuleID") == "aws-access-token" and near is not None and not AWS_SECRET.search(near):
+        return ("AWS access key ID only: not usable without its secret key, and no secret key is within 3 lines. "
+                "It shows the AWS account ID. Check that the key is deactivated if it was ever shared.")
     if rp.endswith(PUBLIC_FILES):
         return "Firebase client keys are public by design. Restrict the key to your app in the Google Cloud console."
     if window and re.search(r"\b[rs]k_test_", window):
@@ -215,6 +240,19 @@ def secret_public(rp, f, window):
     return None
 
 
+def git_ignored(root, paths):
+    """Paths that git ignores and does not track. Empty outside a git repo."""
+    paths = sorted(p for p in paths if p and not p.startswith("/"))
+    if not paths or not pathlib.Path(root, ".git").exists():
+        return set()
+    try:
+        r = subprocess.run(["git", "-C", str(root), "check-ignore", "--stdin"], input="\n".join(paths),
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return set(r.stdout.splitlines()) if r.returncode in (0, 1) else set()
+
+
 def gitleaks_findings(root, cfg, history):
     """Secrets. history=False: current files. history=True: git history (source gitleaks-history)."""
     conf = config.gitleaks_config(root, cfg)
@@ -226,16 +264,20 @@ def gitleaks_findings(root, cfg, history):
     src, scope = ("gitleaks-history", "history") if history else ("gitleaks", "current")
     hint = "Remove the secret and rotate it." + (" The value is in git history: rotate it even after removal." if history else "")
     out = []
+    ignored = set() if history else git_ignored(root, {rel(root, f.get("File", "?")) for f in data or []})
     for f in data or []:
         rp = rel(root, f.get("File", "?"))
         if config.secret_skipped(rp, cfg):
+            continue
+        if rp in ignored:                                # local file git never tracks: not a leak
+            SECRET_NOISE["git-ignored file"] = SECRET_NOISE.get("git-ignored file", 0) + 1
             continue
         window = _window(root, dict(f, File=rp))
         why = secret_noise(root, dict(f, File=rp), window or "")
         if why:
             SECRET_NOISE[why] = SECRET_NOISE.get(why, 0) + 1
             continue
-        public = secret_public(rp, f, window)
+        public = secret_public(rp, f, window, _near(root, dict(f, File=rp)) if f.get("RuleID") == "aws-access-token" else None)
         out.append({"source": src, "rule": f.get("RuleID", ""), "owasp": "A02", "class": "CWE-798",
                     "severity": "low" if public else "high",
                     "confidence": "confirmed", "scope": scope, "file": rp,

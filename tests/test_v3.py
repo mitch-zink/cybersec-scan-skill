@@ -1,5 +1,6 @@
 """v3 step tests (S7, S11-S18, S21-S23). Run: python3 tests/test_v3.py -v"""
 import json
+import subprocess
 import os
 import pathlib
 import shutil
@@ -272,13 +273,23 @@ class SecretFilterTests(unittest.TestCase):
     def test_secret_noise(self):
         d = pathlib.Path(tempfile.mkdtemp())
         (d / "a.md").write_text('curl -s -u "$SK:" https://api.example.com\nIdempotency-Key: refund-x-A-12345678\n'
-                                'tokens: `bg-surface-900`\nk = "sk-live-1234567890abcdef1234"\n')
+                                'tokens: `bg-surface-900`\nk = "sk-live-1234567890abcdef1234"\n'
+                                'u = "https://x.paycomonline.com/jobs?clientkey=A38173BC9D2E4F55"\n'
+                                'v = "https://api.x.com/v1?api_key=A38173BC9D2E4F55"\n')
         f = lambda line, rule="generic-api-key", match="x REDACTED": {"RuleID": rule, "Match": match, "File": "a.md",
                                                                       "StartLine": line, "StartColumn": 1, "EndColumn": 60}
         self.assertEqual(tools.secret_noise(d, f(1, "curl-auth-user")), "placeholder")
         self.assertEqual(tools.secret_noise(d, f(2, match="Idempotency-Key: REDACTED")), "not-a-secret-name")
         self.assertEqual(tools.secret_noise(d, f(3)), "identifier")
         self.assertIsNone(tools.secret_noise(d, f(4)))          # a real key shape is kept
+        self.assertEqual(tools.secret_noise(d, f(5)), "public-url-id")
+        self.assertIsNone(tools.secret_noise(d, f(6)))          # api_key in a URL is a real leak
+
+    def test_aws_key_id_alone_is_low(self):
+        kid = "AKIA" + "Y4H7QWERTYUIOPAS"
+        aws = {"RuleID": "aws-access-token"}
+        self.assertIn("key ID only", tools.secret_public("a.md", aws, kid, "key: " + kid))
+        self.assertIsNone(tools.secret_public("a.md", aws, kid, "id=" + kid + "\nsecret=" + "wJalrXUtnFEMI/K7MDENG/bPxRfiCY" + "EXAMPLEKEY"))
 
 
 class SecretNoiseTests(Fixture):
@@ -534,6 +545,18 @@ else:
         self.assertEqual((st["advisors"], st["dbhealth"]), ("ran", "ran"))
         self.assertEqual(sorted(x["rule"] for x in f), ["auth_rls_initplan", "cache_hit", "seq_scans", "seq_scans"])
         self.assertTrue(all("default_transaction_read_only=on" in ln for ln in open(log).read().splitlines()))
+
+
+class GitIgnoredSecretTests(unittest.TestCase):
+    def test_ignored_untracked_files_are_not_leaks(self):
+        d = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", d], check=True)
+        pathlib.Path(d, ".gitignore").write_text(".env\n")
+        for n in (".env", "app.py", "forced.env"):
+            pathlib.Path(d, n).write_text("x\n")
+        subprocess.run(["git", "-C", d, "add", ".gitignore", "app.py"], check=True)
+        self.assertEqual(tools.git_ignored(d, {".env", "app.py", "forced.env"}), {".env"})
+        self.assertEqual(tools.git_ignored(tempfile.mkdtemp(), {".env"}), set())
 
 
 class ScannerParseTests(unittest.TestCase):

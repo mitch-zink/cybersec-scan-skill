@@ -93,3 +93,14 @@ Read-only DSN through psql (splinter.sql 2026.11.0 plus 6 health checks).
 | 3 | 32 rows. 4 high: dynamic SQL in SECURITY DEFINER functions. | Checked by hand: all values go through `%L`/`%I`, and the sort direction is checked against a fixed list. Pattern-only lints are now `likely` with a hint on what to check. |
 
 Real findings in round 3: 3 `rls_policy_always_true` (the same 3 anon INSERT policies the replay found), cache hit 0.855, 2 materialized views with only seq scans, 10 slow queries (worst: `refresh_ats_window_caches` 109 s mean).
+
+## Dogfood round 6: real working tree (job-bot, 2026-11-28)
+
+| False positive | Count | Fix |
+|---|---|---|
+| Secrets in git-ignored, untracked files (`.env`, `.env.*`, `.playwright-auth/`) | 83 high | Skip files that `git check-ignore` reports. Counted in the "dropped" note. |
+| Paycom `clientkey=` in a job-board URL | 1 high | Public ids in URL query strings (`client_key`, `client_id`, `board_token`) are not secrets. `api_key=` in a URL is still reported. |
+| AWS access key ID with no secret key near it | 5 high | Now low: an ID cannot be used without its secret key. High when a 40-char secret is within 3 lines. |
+| Stale v2 history findings, carried because live mode skips history | 52 high | One history run replaced them (22 left, all real or low). |
+
+Checked as real: 2 zizmor template injections (`inputs.*` in `run:`), the Stripe key in `.codex/config.toml` history, 13 Slack webhooks.
