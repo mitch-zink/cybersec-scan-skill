@@ -457,7 +457,7 @@ class SupabaseTests(unittest.TestCase):
             srv.shutdown()
         self.assertEqual(st["advisors"], "ran")
         self.assertEqual(sorted((x["rule"], x["severity"], x["owasp"]) for x in f),
-                         [("auth_rls_initplan", "medium", "PERF"), ("rls_disabled_in_public", "high", "A02")])
+                         [("auth_rls_initplan", "low", "PERF"), ("rls_disabled_in_public", "high", "A02")])
         self.assertEqual({p for p, _ in seen}, {"/v1/projects/abcdefghijklmnopqrst/advisors/security",
                                                 "/v1/projects/abcdefghijklmnopqrst/advisors/performance"})
         self.assertNotIn("pat-test", json.dumps(f))
@@ -466,7 +466,7 @@ class SupabaseTests(unittest.TestCase):
         import supabase_checks as sc
         script = sc.splinter_script(MINI_SPLINTER)
         self.assertTrue(script.startswith("begin read only;\nset local search_path"))
-        self.assertIn("select coalesce(json_agg(x), '[]') from ((\nselect 'a' as name)\nunion all\n(\nselect 'b')) x;", script)
+        self.assertIn("select coalesce(jsonb_agg(x), '[]') from ((\nselect 'a' as name)\nunion all\n(\nselect 'b')) x;", script)
         self.assertTrue(script.rstrip().endswith("commit;"))
         cache = pathlib.Path(tempfile.mkdtemp())
         (cache / "splinter-2026.11.0.sql").write_text("tampered")
@@ -482,6 +482,28 @@ class SupabaseTests(unittest.TestCase):
         self.assertEqual(sorted((x["rule"], x["severity"]) for x in f),
                          [("cache_hit", "medium"), ("connections", "high"), ("seq_scans", "medium"), ("slow_queries", "medium")])
 
+    def test_lints_group_per_rule_except_direct_exposure(self):
+        import supabase_checks as sc
+        def lint(name, level, cat, table):
+            return {"name": name, "title": name, "level": level, "categories": [cat], "detail": f"`public.{table}`",
+                    "metadata": {"schema": "public", "name": table}, "cache_key": f"{name}_{table}"}
+        lints = [lint("multiple_permissive_policies", "WARN", "PERFORMANCE", t) for t in ("a", "b", "c")]
+        lints += [lint("rls_policy_always_true", "WARN", "SECURITY", t) for t in ("a", "b")]
+        lints += [lint("rls_disabled_in_public", "ERROR", "SECURITY", "d")]
+        f = sc.lint_findings(lints, "h")
+        by = {}
+        for x in f:
+            by.setdefault(x["rule"], []).append(x)
+        self.assertEqual(len(by["multiple_permissive_policies"]), 1)
+        g = by["multiple_permissive_policies"][0]
+        self.assertEqual((g["objects"], g["severity"]), (["public.a", "public.b", "public.c"], "low"))
+        self.assertEqual(len(by["rls_policy_always_true"]), 2)
+        self.assertEqual(by["rls_disabled_in_public"][0]["severity"], "high")
+        self.assertIn("3 objects", tools.objects_html(g))
+        d = sc.lint_findings([lint("anon_dynamic_sql_function_executable", "ERROR", "SECURITY", "f")], "h")[0]
+        self.assertEqual((d["severity"], d["confidence"]), ("high", "likely"))
+        self.assertIn("%L", d["fix_hint"])
+
     def test_psql_path_runs_splinter_and_health_read_only(self):
         import supabase_checks as sc
         d = tempfile.mkdtemp()
@@ -495,6 +517,9 @@ if "begin read only" in script:
     print(json.dumps([{json.dumps(LINT)}]))
 elif "heap_blks_hit" in script:
     print('[{{"ratio": 0.5}}]')
+elif "seq_tup_read" in script:                       # real psql json_agg style: one row per line
+    print('[{{"t": "a", "seq_scan": 9, "idx_scan": 0, "rows": 20000}}, ')
+    print(' {{"t": "b", "seq_scan": 8, "idx_scan": 1, "rows": 30000}}]')
 else:
     print('[]')
 """)
@@ -507,7 +532,7 @@ else:
         finally:
             os.environ["PATH"], sc.splinter_sql = old_path, old_sql
         self.assertEqual((st["advisors"], st["dbhealth"]), ("ran", "ran"))
-        self.assertEqual(sorted(x["rule"] for x in f), ["auth_rls_initplan", "cache_hit"])
+        self.assertEqual(sorted(x["rule"] for x in f), ["auth_rls_initplan", "cache_hit", "seq_scans", "seq_scans"])
         self.assertTrue(all("default_transaction_read_only=on" in ln for ln in open(log).read().splitlines()))
 
 

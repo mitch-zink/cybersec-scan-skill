@@ -375,6 +375,15 @@ def _sev_key(f):
             -float(f.get("epss") or 0), f.get("id", ""))
 
 
+def objects_html(f):
+    """Grouped findings (one per rule) list every affected object in a collapsed block."""
+    objs = f.get("objects") or []
+    if not objs:
+        return ""
+    return (f'<details><summary>{len(objs)} objects</summary><code>'
+            + "<br>".join(H.escape(str(o)) for o in objs) + "</code></details>")
+
+
 def html_report(findings, meta, notes, root=".", max_rows=500, warnings=(), info=()):
     """One static page: open findings, a fixed section, tool warnings and coverage notes."""
     e = lambda s: H.escape(str(s))  # noqa: E731
@@ -392,7 +401,7 @@ def html_report(findings, meta, notes, root=".", max_rows=500, warnings=(), info
             f'<td>{e(f.get("status", "new"))}</td><td>{e(f.get("confidence", ""))}</td>'
             f'<td class="cls">{e(f["class"])}{tag}</td><td>{e(f.get("owasp", ""))}</td><td>{e(f.get("source", "agent"))}</td>'
             f'<td>{e(f.get("scope", ""))}</td><td><code>{e(f["file"])}</code> {e(f["lines"])}</td>'
-            f'<td><code>{e(f["evidence"])}</code></td><td>{e(f.get("fix_hint", ""))}</td>'
+            f'<td><code>{e(f["evidence"])}</code>{objects_html(f)}</td><td>{e(f.get("fix_hint", ""))}</td>'
             f'<td>{e(f.get("verdict", "new"))} <button type="button" data-cmd="{e(cmd)}" onclick="cp(this)">copy verdict cmd</button></td></tr>')
     fixed_rows = "".join(
         f'<tr><td><span class="sev {e(f["severity"])}">{e(f["severity"])}</span></td><td>{e(f["class"])}</td>'

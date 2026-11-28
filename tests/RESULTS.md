@@ -81,3 +81,15 @@ The 6 left were created after the last sweep; the live catalog says no API role 
 | Slow queries (`extensions.pg_stat_statements`) | Ran. 10 found, for example a queue tick at 55 s mean over 2,808 calls |
 | splinter.sql wrapper (first 2 lints, run as-is) | Columns parse into findings: 23 unindexed foreign keys, 0 exposed `auth.users` |
 | No credential set | `advisors: NOT RUN (set SUPABASE_ACCESS_TOKEN, or CYBERSEC_DB_URL for splinter.sql)` |
+
+## Supabase-native checks: first end-to-end live run (job-bot, 2026-11-28)
+
+Read-only DSN through psql (splinter.sql 2026.11.0 plus 6 health checks).
+
+| Round | Result | Fix |
+|---|---|---|
+| 1 | advisors: error. Health checks with 2+ rows returned nothing. | psql prints `json_agg` one row per line; the tool parsed only the last line. Now `jsonb_agg` (one line) and parse from the first `[` line. |
+| 2 | 1,200 rows (438 `multiple_permissive_policies`, 322 SECDEF executable). | One row per rule with an object list. Direct exposures (RLS off, `WITH CHECK (true)`, dynamic SQL, exposed `auth.users`) stay one row per object. Performance lints rank one level lower. |
+| 3 | 32 rows. 4 high: dynamic SQL in SECURITY DEFINER functions. | Checked by hand: all values go through `%L`/`%I`, and the sort direction is checked against a fixed list. Pattern-only lints are now `likely` with a hint on what to check. |
+
+Real findings in round 3: 3 `rls_policy_always_true` (the same 3 anon INSERT policies the replay found), cache hit 0.855, 2 materialized views with only seq scans, 10 slow queries (worst: `refresh_ats_window_caches` 109 s mean).

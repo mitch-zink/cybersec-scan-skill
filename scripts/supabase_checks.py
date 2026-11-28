@@ -52,12 +52,14 @@ def _psql(dsn, script, timeout=180):
                        capture_output=True, text=True, timeout=timeout, env=env)
     if r.returncode != 0:
         raise RuntimeError("psql failed")
-    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
-    return json.loads(lines[-1]) if lines else []
+    lines = r.stdout.splitlines()
+    start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("[")), None)
+    return json.loads("\n".join(lines[start:])) if start is not None else []
 
 
 def as_json(sql):
-    return f"select coalesce(json_agg(x), '[]') from ({sql}) x;"
+    """jsonb_agg prints on one line; json_agg puts a newline between rows."""
+    return f"select coalesce(jsonb_agg(x), '[]') from ({sql}) x;"
 
 
 def splinter_sql(cache=CACHE):
@@ -95,16 +97,56 @@ def advisors_api(ref, token):
     return lints
 
 
+# Security lints that are a direct exposure: one finding per object. All other lints: one finding per rule.
+PER_OBJECT = {"rls_disabled_in_public", "policy_exists_rls_disabled", "security_definer_view", "auth_users_exposed",
+              "sensitive_columns_exposed", "rls_policy_always_true", "anon_dynamic_sql_function_executable",
+              "authenticated_dynamic_sql_function_executable", "rls_references_user_metadata"}
+SEV = ["critical", "high", "medium", "low"]
+# Lints that match a code pattern, not a proven exposure: confidence "likely", plus what to check.
+PATTERN_ONLY = {
+    "anon_dynamic_sql_function_executable": "Check that every caller value goes through format() %L or %I, or EXECUTE ... USING.",
+    "authenticated_dynamic_sql_function_executable": "Check that every caller value goes through format() %L or %I, or EXECUTE ... USING.",
+    "anon_security_definer_function_executable": "Check that each function checks auth.uid() or a role, or revoke EXECUTE from anon.",
+    "authenticated_security_definer_function_executable": "Check that each function checks auth.uid() or a role before it reads or writes rows of other users.",
+}
+
+
+def _severity(x):
+    sev = LEVEL.get(x.get("level"), "low")
+    if "SECURITY" not in [c.upper() for c in x.get("categories") or []] and sev != "low":
+        sev = SEV[SEV.index(sev) + 1]                    # performance lints rank one level below security lints
+    return sev
+
+
+def _object(x):
+    m = x.get("metadata") or {}
+    return ".".join(str(m[k]) for k in ("schema", "name") if m.get(k)) or x.get("cache_key") or x["name"]
+
+
 def lint_findings(lints, host):
-    out = {}
+    out, groups = {}, {}
     for x in lints:
-        cats = [c.upper() for c in x.get("categories") or []]
-        f = {"source": "advisors", "rule": x["name"], "class": x["name"], "severity": LEVEL.get(x.get("level"), "low"),
-             "owasp": "A02" if "SECURITY" in cats else "PERF", "confidence": "confirmed", "scope": "live",
-             "file": f"db:{host}", "lines": "-", "evidence": f"{x.get('title', x['name'])}: {x.get('detail', '')}"[:300],
-             "fp": x.get("cache_key") or f"{x['name']}|{x.get('detail', '')}",
-             "fix_hint": f"{x.get('description', '')} {x.get('remediation', '')}".strip()[:400]}
-        out[f["fp"]] = f
+        x = dict(x, detail=(x.get("detail") or "").replace("\\`", "`"))   # splinter escapes backticks
+        security = "SECURITY" in [c.upper() for c in x.get("categories") or []]
+        base = {"source": "advisors", "rule": x["name"], "class": x["name"], "severity": _severity(x),
+                "owasp": "A02" if security else "PERF",
+                "confidence": "likely" if x["name"] in PATTERN_ONLY else "confirmed", "scope": "live",
+                "file": f"db:{host}", "lines": "-"}
+        hint = f"{PATTERN_ONLY.get(x['name'], '')} {x.get('description', '')} {x.get('remediation', '')}".strip()
+        if x.get("level") == "ERROR" or x["name"] in PER_OBJECT:
+            fp = x.get("cache_key") or f"{x['name']}|{x['detail']}"
+            out[fp] = dict(base, evidence=f"{x.get('title', x['name'])}: {x['detail']}"[:300], fp=fp, fix_hint=hint[:400])
+        else:
+            g = groups.setdefault(x["name"], dict(base, title=x.get("title", x["name"]), hint=hint, objects=set()))
+            g["objects"].add(_object(x))
+            if SEV.index(base["severity"]) < SEV.index(g["severity"]):
+                g["severity"] = base["severity"]
+    for name, g in groups.items():
+        objs = sorted(g.pop("objects"))
+        title, hint = g.pop("title"), g.pop("hint")
+        out[f"group|{name}"] = dict(g, fp=f"group|{name}", objects=objs,
+                                    evidence=f"{title}: {len(objs)} objects: {', '.join(objs)}"[:300],
+                                    fix_hint=hint[:400])
     return list(out.values())
 
 
@@ -151,8 +193,9 @@ def run(root, cfg, url, dsn, host):
             st["advisors"], how = "ran", "splinter.sql 2026.11.0"
         else:
             st["advisors"], how = "missing", ""
-    except (urllib.error.URLError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+    except (urllib.error.URLError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
         st["advisors"], how = "error", ""
+        notes.append(f"Supabase advisors: error ({type(e).__name__}: {str(e)[:80] if isinstance(e, RuntimeError) else 'see logs'}).")
     if st["advisors"] == "ran":
         notes.append(f"Supabase advisors ({how}): {len(out)} lints.")
     if dsn and shutil.which("psql"):
