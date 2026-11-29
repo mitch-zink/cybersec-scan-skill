@@ -96,13 +96,17 @@ def psql_json(dsn, sql, timeout=60):
 
 
 def catalog(dsn, host, r5_funcs):
-    """Returns (status, findings, executable function names)."""
-    if not shutil.which("psql"):
+    """dsn: a psql URL, or a read-only query function (sql -> rows). Returns (status, findings, executable function names)."""
+    if callable(dsn):
+        q = dsn
+    elif shutil.which("psql"):
+        q = lambda sql: psql_json(dsn, sql)
+    else:
         return "missing", [], set()
     try:
-        rows = {k: psql_json(dsn, v) for k, v in CATALOG.items()}
+        rows = {k: q(v) for k, v in CATALOG.items()}
         names = ",".join("'" + f.replace("'", "''") + "'" for f in sorted(r5_funcs)) or "''"
-        fx = psql_json(dsn, FUNCS.format(names))
+        fx = q(FUNCS.format(names))
     except (RuntimeError, subprocess.TimeoutExpired, ValueError, OSError):
         return "error", [], set()
     out = [finding("L1", x["t"], "critical" if x["tenant"] else "high", "", host) for x in rows["L1"]]
@@ -128,9 +132,10 @@ def run(root, cfg, sql_findings, sql_rows):
         notes.append(f"Live anon probe: {s['tables']} tables, {s['readable']} readable, tenant tables that returned rows: {len(f)}.")
     else:
         st["live-probe"] = "missing"
-    if dsn:
+    runner = supabase_checks.sql_runner(cfg, url, dsn)   # token: read-only API endpoint; else psql
+    if runner or dsn:
         r5 = {f.get("function", "").split(".")[-1]: f["id"] for f in sql_findings if f.get("rule") == "R5"}
-        st["live-catalog"], f, callable_ = catalog(dsn, host, set(r5))
+        st["live-catalog"], f, callable_ = catalog(runner or dsn, host, set(r5))
         if st["live-catalog"] == "ran":
             out += f
             drop = {x["id"] for x in sql_findings if x.get("rule") in ("R1", "R2", "R8", "R9")}
@@ -142,4 +147,6 @@ def run(root, cfg, sql_findings, sql_rows):
     st.update(sb_st)
     if sb_st.get("advisors") == "ran":              # advisors cover RLS off, definer views and search_path
         out = [f for f in out if f["rule"] not in ("L1", "L3", "L4")]
+        l2 = {f["table"] for f in out if f["rule"] == "L2"}   # L2 says more (tenant table): keep it, drop the same lint
+        sb_f = [f for f in sb_f if not (f["rule"] == "rls_policy_always_true" and f.get("table") in l2)]
     return st, out + sb_f, drop, notes + sb_notes

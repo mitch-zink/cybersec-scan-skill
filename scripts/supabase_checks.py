@@ -1,8 +1,10 @@
 """Supabase-native checks (opt-in, read-only). Stdlib only.
-  Advisors: Management API v1 security + performance lints (needs a personal access token),
-            else splinter.sql (the linter behind the advisors) through psql (needs a read-only DB URL).
-  Health:   inspect-style database health through psql: cache hit, seq scans, slow queries,
-            long-running queries, dead tuples, connection use.
+With a personal access token (one key, every project it can see):
+  Advisors: Management API lints, plus splinter.sql 2026.11.0 through the read-only SQL endpoint
+            (the API runs an older splinter; both are merged on cache_key).
+  Settings: auth, network, SSL, Data API schemas, backups, buckets, edge functions (supabase_config.py).
+  Health:   cache hit, seq scans, slow queries, long-running queries, dead tuples, connection use.
+With only a DB URL: splinter.sql and health through psql (default_transaction_read_only=on).
 Tokens and URLs are never printed or stored; findings name only the project host."""
 import hashlib
 import json
@@ -14,7 +16,9 @@ import subprocess
 import urllib.error
 import urllib.request
 
-API = "https://api.supabase.com/v1/projects/{ref}/advisors/{kind}"
+import supabase_config
+
+API_BASE = "https://api.supabase.com/v1/projects/{ref}/"
 SPLINTER_URL = "https://raw.githubusercontent.com/supabase/splinter/2026.11.0/splinter.sql"
 SPLINTER_SHA256 = "e652eb2be316eaf44ad523e8b0e6e76bb4952942be86692811064d0b72402b46"
 CACHE = pathlib.Path.home() / ".cache" / "cybersec-scan"
@@ -87,14 +91,35 @@ def splinter_script(text):
     return "begin read only;\n" + text[:cut] + "\n" + as_json(text[cut:]) + "\ncommit;\n"
 
 
+def api(ref, token, path, body=None, timeout=60):
+    """One Management API call. GET, or POST with a JSON body."""
+    req = urllib.request.Request(API_BASE.format(ref=ref) + path, method="POST" if body is not None else "GET",
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {token}", "User-Agent": "cybersec-scan",
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"null")
+
+
+def api_sql(ref, token, sql, timeout=120):
+    """Rows from the read-only SQL endpoint (role supabase_read_only_user, read-only transaction)."""
+    return api(ref, token, "database/query/read-only", {"query": sql}, timeout) or []
+
+
 def advisors_api(ref, token):
     lints = []
     for kind in ("security", "performance"):
-        req = urllib.request.Request(API.format(ref=ref, kind=kind),
-                                     headers={"Authorization": f"Bearer {token}", "User-Agent": "cybersec-scan"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            lints += json.loads(r.read()).get("lints", [])
+        lints += (api(ref, token, f"advisors/{kind}") or {}).get("lints", [])
     return lints
+
+
+def splinter_api(ref, token, text):
+    """splinter.sql through the read-only endpoint: setup statements, then the final query as one jsonb value."""
+    m = re.search(r"end\s*\$\$;\s*\n\s*\(", text)
+    if not m:
+        raise RuntimeError("splinter.sql layout changed")
+    rows = api_sql(ref, token, text[:m.end() - 1] + "\n" + as_json(text[m.end() - 1:]).rstrip(";"), timeout=240)
+    return list(rows[0].values())[0] if rows else []
 
 
 # Security lints that are a direct exposure: one finding per object. All other lints: one finding per rule.
@@ -135,7 +160,7 @@ def lint_findings(lints, host):
         hint = f"{PATTERN_ONLY.get(x['name'], '')} {x.get('description', '')} {x.get('remediation', '')}".strip()
         if x.get("level") == "ERROR" or x["name"] in PER_OBJECT:
             fp = x.get("cache_key") or f"{x['name']}|{x['detail']}"
-            out[fp] = dict(base, evidence=f"{x.get('title', x['name'])}: {x['detail']}"[:300], fp=fp, fix_hint=hint[:400])
+            out[fp] = dict(base, table=_object(x), evidence=f"{x.get('title', x['name'])}: {x['detail']}"[:300], fp=fp, fix_hint=hint[:400])
         else:
             g = groups.setdefault(x["name"], dict(base, title=x.get("title", x["name"]), hint=hint, objects=set()))
             g["objects"].add(_object(x))
@@ -179,37 +204,73 @@ def health_findings(rows, host):
     return f
 
 
-def run(root, cfg, url, dsn, host):
-    """Returns (status by part, findings, notes)."""
-    st, out, notes = {}, [], []
-    token = os.environ.get(cfg.get("supabase", {}).get("access_token_env", "SUPABASE_ACCESS_TOKEN"), "")
-    ref = cfg.get("supabase", {}).get("project_ref") or project_ref(url)
-    try:
-        if token and ref:
-            out += lint_findings(advisors_api(ref, token), host)
-            st["advisors"], how = "ran", "Management API"
-        elif dsn and shutil.which("psql"):
-            out += lint_findings(_psql(dsn, splinter_script(splinter_sql())), host)
-            st["advisors"], how = "ran", "splinter.sql 2026.11.0"
-        else:
-            st["advisors"], how = "missing", ""
-    except (urllib.error.URLError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
-        st["advisors"], how = "error", ""
-        notes.append(f"Supabase advisors: error ({type(e).__name__}: {str(e)[:80] if isinstance(e, RuntimeError) else 'see logs'}).")
-    if st["advisors"] == "ran":
-        notes.append(f"Supabase advisors ({how}): {len(out)} lints.")
+def _health(query, host):
+    rows, skipped = {}, []
+    for name, sql in HEALTH.items():
+        try:
+            rows[name] = query(sql)
+        except (urllib.error.URLError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            rows[name] = None                            # e.g. pg_stat_statements not enabled
+            skipped.append(name)
+    h = health_findings(rows, host)
+    return h, f"Database health: {len(h)} findings" + (f"; not available: {', '.join(skipped)}." if skipped else ".")
+
+
+def _creds(cfg, url):
+    sc = cfg.get("supabase", {})
+    return os.environ.get(sc.get("access_token_env", "SUPABASE_ACCESS_TOKEN"), ""), sc.get("project_ref") or project_ref(url)
+
+
+def sql_runner(cfg, url, dsn):
+    """Read-only query function for the live catalog: the API endpoint with a token, else psql. None if neither."""
+    token, ref = _creds(cfg, url)
+    if token and ref:
+        return lambda q: api_sql(ref, token, q, 60)
     if dsn and shutil.which("psql"):
-        rows = {}
-        for name, sql in HEALTH.items():
+        return lambda q: _psql(dsn, as_json(q), timeout=60)
+    return None
+
+
+def run(root, cfg, url, dsn, host):
+    """Returns (status by part, findings, notes). A token runs every check; a DB URL runs advisors and health."""
+    st, out, notes = {}, [], []
+    token, ref = _creds(cfg, url)
+    use_api, psql_ok = bool(token and ref), bool(dsn and shutil.which("psql"))
+    errs = (urllib.error.URLError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired)
+    lints, how = [], []
+    if use_api:
+        for label, fn in (("Management API", lambda: advisors_api(ref, token)),
+                          ("splinter.sql 2026.11.0", lambda: splinter_api(ref, token, splinter_sql()))):
             try:
-                rows[name] = _psql(dsn, as_json(sql), timeout=60)
-            except (RuntimeError, ValueError, subprocess.TimeoutExpired):
-                rows[name] = None                        # e.g. pg_stat_statements not enabled
-        h = health_findings(rows, host)
+                lints += fn()
+                how.append(label)
+            except errs as e:
+                notes.append(f"Supabase advisors ({label}): error ({type(e).__name__}).")
+    elif psql_ok:
+        try:
+            lints = _psql(dsn, splinter_script(splinter_sql()))
+            how.append("splinter.sql 2026.11.0 via psql")
+        except errs as e:
+            notes.append(f"Supabase advisors: error ({type(e).__name__}: "
+                         f"{str(e)[:80] if isinstance(e, RuntimeError) else 'see logs'}).")
+    st["advisors"] = "ran" if how else ("error" if (use_api or psql_ok) else "missing")
+    if how:
+        lf = lint_findings(lints, host)
+        out += lf
+        notes.append(f"Supabase advisors ({' + '.join(how)}): {len(lints)} lints in {len(lf)} findings.")
+    if use_api:
+        cf, cn = supabase_config.findings(lambda path: api(ref, token, path), host, {x["name"] for x in lints})
+        out += cf
+        notes += cn + [f"Supabase settings (Management API): {len(cf)} findings."]
+        st["settings"] = "ran"
+    else:
+        st["settings"] = "missing"
+    query = sql_runner(cfg, url, dsn)
+    if query:
+        h, note = _health(query, host)
         out += h
+        notes.append(note)
         st["dbhealth"] = "ran"
-        skipped = [k for k, v in rows.items() if v is None]
-        notes.append(f"Database health: {len(h)} findings" + (f"; not available: {', '.join(skipped)}." if skipped else "."))
     else:
         st["dbhealth"] = "off"
     return st, out, notes

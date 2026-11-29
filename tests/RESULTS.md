@@ -104,3 +104,15 @@ Real findings in round 3: 3 `rls_policy_always_true` (the same 3 anon INSERT pol
 | Stale v2 history findings, carried because live mode skips history | 52 high | One history run replaced them (22 left, all real or low). |
 
 Checked as real: 2 zizmor template injections (`inputs.*` in `run:`), the Stripe key in `.codex/config.toml` history, 13 Slack webhooks.
+
+## Dogfood round 7: one token runs every Supabase check (job-bot, 2026-11-28)
+
+`SUPABASE_ACCESS_TOKEN` only, no DB URL. Every part ran: advisors (API 1,176 lints + splinter 1,183, merged), settings, health, catalog.
+
+| Check | Result | Hand check |
+|---|---|---|
+| API advisors vs splinter 2026.11.0 | API missed `rls_policy_always_true` (3) and dynamic SQL (4) | Both now run |
+| `auth_redirect_wildcard_host` | 4 URLs `https://job-*-bot-...vercel.app` | Real: anyone can name a Vercel project to match the pattern |
+| Redirect false positives | `com.zinklabs.jobagent://**`, `capacitor://localhost` | Fixed: app schemes and app shells are skipped |
+| Duplicate of live L2 | `rls_policy_always_true` on the same 3 tables | Fixed: L2 kept (it knows the tenant column) |
+| Settings | network open, SSL off, `storage` schema in the Data API, email autoconfirm, 118/118 functions `verify_jwt` off, PITR off, 3 public buckets | Values read from the API by hand: all match |

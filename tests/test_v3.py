@@ -440,38 +440,91 @@ MINI_SPLINTER = ("set local search_path = '';\ndo $$ begin perform 1; end $$;\n\
 
 
 class SupabaseTests(unittest.TestCase):
-    def test_advisors_api(self):
+    def test_token_runs_every_supabase_check(self):
         import http.server
         import threading
         import supabase_checks as sc
         seen = []
+        auth = {"mailer_autoconfirm": True, "external_email_enabled": True, "security_captcha_enabled": False,
+                "disable_signup": False, "password_hibp_enabled": True, "password_min_length": 8,
+                "mfa_totp_enroll_enabled": True, "mfa_web_authn_enroll_enabled": False, "mfa_phone_enroll_enabled": False,
+                "mailer_otp_exp": 600, "refresh_token_rotation_enabled": True, "jwt_exp": 3600,
+                "mailer_secure_email_change_enabled": True, "sms_test_otp": "", "external_phone_enabled": False,
+                "oauth_server_enabled": False, "oauth_server_allow_dynamic_registration": False,
+                "smtp_pass": "SMTP-SECRET",
+                "uri_allow_list": "https://app.example.com/**,https://*.vercel.app/**,http://localhost:3000,"
+                                  "com.example.app://**,capacitor://localhost/**,http://staging.example.com"}
+        gets = {"config/auth": auth,
+                "network-restrictions": {"config": {"dbAllowedCidrs": ["0.0.0.0/0"], "dbAllowedCidrsV6": []}},
+                "ssl-enforcement": {"currentConfig": {"database": False}},
+                "postgrest": {"db_schema": "public,storage,graphql_public", "max_rows": 1000},
+                "database/backups": {"pitr_enabled": False},
+                "storage/buckets": [{"name": "avatars", "public": True, "allowed_mime_types": None},
+                                    {"name": "docs", "public": False}],
+                "functions": [{"slug": "hook", "verify_jwt": False}, {"slug": "api", "verify_jwt": True}]}
 
         class H(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen.append((self.path, self.headers.get("Authorization")))
-                body = {"lints": [LINT] if self.path.endswith("/performance") else
-                        [dict(LINT, name="rls_disabled_in_public", level="ERROR", categories=["SECURITY"], cache_key="rls_x")]}
+            def _send(self, body):
                 self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(body).encode())
+
+            def do_GET(self):
+                seen.append(("GET", self.path, self.headers.get("Authorization")))
+                sub = self.path.split("/abcdefghijklmnopqrst/", 1)[1]
+                if sub.startswith("advisors/"):
+                    return self._send({"lints": [LINT] if sub.endswith("performance") else
+                                       [dict(LINT, name="rls_disabled_in_public", level="ERROR", categories=["SECURITY"],
+                                             cache_key="rls_x")]})
+                self._send(gets[sub])
+
+            def do_POST(self):
+                q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["query"]
+                seen.append(("POST", self.path, q[:30]))
+                if "unindexed" in q or "select 'a'" in q:          # splinter: same lint twice, merged on cache_key
+                    return self._send([{"coalesce": [dict(LINT, name="rls_policy_always_true", categories=["SECURITY"],
+                                                          cache_key="always_t"), LINT]}])
+                if "heap_blks_hit" in q:
+                    return self._send([{"ratio": 0.5}])
+                self._send([])
 
             def log_message(self, *a):
                 pass
         srv = http.server.HTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        old = sc.API
-        sc.API = f"http://127.0.0.1:{srv.server_port}" + "/v1/projects/{ref}/advisors/{kind}"
+        old, old_sql = sc.API_BASE, sc.splinter_sql
+        sc.API_BASE = f"http://127.0.0.1:{srv.server_port}" + "/v1/projects/{ref}/"
+        sc.splinter_sql = lambda cache=None: MINI_SPLINTER
         os.environ["SUPABASE_ACCESS_TOKEN"] = "pat-test"
         try:
             st, f, notes = sc.run("/x", {"supabase": {}}, "https://abcdefghijklmnopqrst.supabase.co", "", "abcdefghijklmnopqrst.supabase.co")
+            runner = sc.sql_runner({"supabase": {}}, "https://abcdefghijklmnopqrst.supabase.co", "")
         finally:
-            sc.API = old
+            sc.API_BASE, sc.splinter_sql = old, old_sql
             del os.environ["SUPABASE_ACCESS_TOKEN"]
             srv.shutdown()
-        self.assertEqual(st["advisors"], "ran")
-        self.assertEqual(sorted((x["rule"], x["severity"], x["owasp"]) for x in f),
-                         [("auth_rls_initplan", "low", "PERF"), ("rls_disabled_in_public", "high", "A02")])
-        self.assertEqual({p for p, _ in seen}, {"/v1/projects/abcdefghijklmnopqrst/advisors/security",
-                                                "/v1/projects/abcdefghijklmnopqrst/advisors/performance"})
-        self.assertNotIn("pat-test", json.dumps(f))
+        self.assertEqual((st["advisors"], st["settings"], st["dbhealth"]), ("ran", "ran", "ran"))
+        rules = sorted(x["rule"] for x in f)
+        self.assertEqual(rules, sorted(["auth_rls_initplan", "rls_disabled_in_public", "rls_policy_always_true", "cache_hit",
+                                        "auth_email_autoconfirm", "auth_no_captcha", "auth_redirect_wildcard_host",
+                                        "auth_redirect_localhost", "auth_redirect_http", "db_network_open", "db_ssl_not_enforced",
+                                        "api_extra_schemas", "pitr_off", "storage_public_buckets", "edge_function_no_jwt"]))
+        by = {x["rule"]: x for x in f}
+        self.assertEqual(by["auth_redirect_wildcard_host"]["objects"], ["https://*.vercel.app/**"])
+        self.assertEqual(by["auth_redirect_localhost"]["objects"], ["http://localhost:3000"])
+        self.assertEqual(by["auth_redirect_http"]["objects"], ["http://staging.example.com"])
+        self.assertEqual(by["edge_function_no_jwt"]["objects"], ["hook"])
+        self.assertEqual(by["api_extra_schemas"]["objects"], ["storage"])
+        self.assertEqual(by["auth_rls_initplan"]["severity"], "low")
+        self.assertTrue(all(m == "GET" or path.endswith("/database/query/read-only") for m, path, _ in seen))
+        self.assertTrue(callable(runner))
+        self.assertNotIn("pat-test", json.dumps(f) + json.dumps(notes))
+        self.assertNotIn("SMTP-SECRET", json.dumps(f) + json.dumps(notes))
+
+    def test_missing_setting_field_gives_a_note(self):
+        import supabase_config as scfg
+        f, notes = scfg.findings(lambda path: {} if path == "config/auth" else (_ for _ in ()).throw(OSError()), "h")
+        self.assertEqual(f, [])
+        self.assertTrue(any("fields not in the API response" in n and "mailer_autoconfirm" in n for n in notes))
+        self.assertTrue(any("network-restrictions not read" in n for n in notes))
 
     def test_splinter_script_and_checksum(self):
         import supabase_checks as sc

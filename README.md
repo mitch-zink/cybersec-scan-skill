@@ -17,8 +17,9 @@ It combines deterministic scanners with an AI reviewer. It never changes your co
 | Containers and IaC | Dockerfile, Terraform, Kubernetes, Helm misconfiguration | trivy config | Check ID, file, lines |
 | Database (Postgres or Supabase migrations) | RLS off (R1), open `true` policies (R2), unguarded SECURITY DEFINER functions (R5), sign-in-only policies (R6), `user_metadata` in policies (R7), no fixed `search_path` (R8), views without `security_invoker` (R9) | SQL replay | Final state of every table, view and function |
 | Database, live (opt-in) | Same rules on the real catalog (L1-L4); anon key can read rows of a tenant table (L5) | live mode, read-only | Replaces replay results it disproves |
-| Supabase advisors (opt-in, live) | All Supabase Security and Performance Advisor lints: RLS, exposed `auth.users`, definer views, mutable `search_path`, `auth_rls_initplan`, unindexed foreign keys, duplicate and unused indexes, multiple permissive policies, auth and network settings | Management API (`SUPABASE_ACCESS_TOKEN`), else [splinter.sql](https://github.com/supabase/splinter) 2026.11.0 through `psql` (`CYBERSEC_DB_URL`) | One finding per lint, with the Supabase remediation link |
-| Database health (opt-in, live) | Query optimizer health: cache hit ratio, sequential scans on large tables, slow queries (`pg_stat_statements`), long-running queries, dead tuples, connection use | `psql` (`CYBERSEC_DB_URL`) | Table or query, numbers, and the fix |
+| Supabase advisors (opt-in, live) | All Supabase Security and Performance Advisor lints: RLS, `WITH CHECK (true)` policies, exposed `auth.users`, definer views, dynamic SQL in definer functions, mutable `search_path`, `auth_rls_initplan`, unindexed foreign keys, duplicate and unused indexes, multiple permissive policies | Token: Management API lints plus [splinter.sql](https://github.com/supabase/splinter) 2026.11.0 through the read-only SQL endpoint (the API runs an older splinter). DB URL only: splinter.sql through `psql` | Direct exposures: one finding per object. Other lints: one finding per rule with the object list |
+| Database health (opt-in, live) | Query optimizer health: cache hit ratio, sequential scans on large tables, slow queries (`pg_stat_statements`), long-running queries, dead tuples, connection use | Read-only SQL endpoint (token), else `psql` (`CYBERSEC_DB_URL`) | Table or query, numbers, and the fix |
+| Supabase settings (opt-in, live) | Auth: email confirm off, no CAPTCHA, leaked-password check off, short passwords, no MFA, long OTP or JWT expiry, refresh rotation off, test OTP numbers, OAuth dynamic registration, wildcard, http and localhost redirect URLs. Project: database open to any IP, SSL not enforced, extra schemas in the Data API, high max rows, PITR off, public buckets, edge functions with `verify_jwt` off | Management API, GET only (`SUPABASE_ACCESS_TOKEN`) | One finding per setting; lists hold the objects. A field missing from the API gives a note, not a silent pass |
 | Logic, auth and tenant bugs | Broken access control, injection, auth bypass, cross-tenant leaks | AI reviewer, in batches | Finding with cited lines, the control it checked, and a fix hint |
 
 Test, fixture, mock, example and documentation files are skipped for code review by default. The secrets scan reads docs and markdown.
@@ -95,8 +96,8 @@ Supabase checks run in live mode too:
 
 | Credential | What runs |
 |---|---|
-| `SUPABASE_ACCESS_TOKEN` (personal access token; project ref comes from the URL or `[supabase] project_ref`) | Security and Performance Advisors through the Management API |
-| `CYBERSEC_DB_URL` (read-only login) | splinter.sql (checksum-pinned) for the advisors when no token is set, plus the database health checks and catalog checks |
+| `SUPABASE_ACCESS_TOKEN` (personal access token; project ref comes from the URL or `[supabase] project_ref`) | Everything: advisors (API + splinter.sql), settings, health and catalog checks. SQL goes through the read-only endpoint (`supabase_read_only_user`, read-only transaction). No DB URL needed |
+| `CYBERSEC_DB_URL` (read-only login) | When no token is set: splinter.sql, health and catalog checks through `psql` with `default_transaction_read_only=on`. No settings checks |
 
 When the advisors run, they replace the catalog checks L1, L3 and L4.
 
